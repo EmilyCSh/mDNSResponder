@@ -233,6 +233,13 @@ int main(int argc, char **argv)
         }
     }
 
+#ifdef __linux__
+    // Re-open multicast sockets after dropping privileges so SO_REUSEPORT ownership
+    // matches the unprivileged UID on subsequent interface refreshes.
+    if (mStatus_NoError == err)
+        err = mDNSPlatformPosixRefreshInterfaceList(&mDNSStorage);
+#endif
+
     if (mStatus_NoError == err)
         err = MainLoop(&mDNSStorage);
 

@@ -1919,6 +1919,15 @@ mDNSlocal int SetupSocket(struct sockaddr *intfAddr, mDNSIPPort port, int interf
             if (err < 0) { err = errno; perror("setsockopt - IP_MULTICAST_TTL"); }
         }
 
+#if defined(__linux__) && defined(SO_BINDTODEVICE)
+        if (err == 0 && interfaceIndex != 0)
+        {
+            char ifname[IF_NAMESIZE];
+            if (if_indextoname(interfaceIndex, ifname) != NULL)
+                BindSocketToDevice(*sktPtr, ifname);
+        }
+#endif
+
         // And start listening for packets
         if (err == 0)
         {
@@ -1985,6 +1994,15 @@ mDNSlocal int SetupSocket(struct sockaddr *intfAddr, mDNSIPPort port, int interf
         }
 
         // and multicast packets with TTL 255 too
+#if defined(__linux__) && defined(SO_BINDTODEVICE)
+        if (err == 0 && interfaceIndex != 0)
+        {
+            char ifname[IF_NAMESIZE];
+            if (if_indextoname(interfaceIndex, ifname) != NULL)
+                BindSocketToDevice(*sktPtr, ifname);
+        }
+#endif
+
         // There's some debate as to whether IPV6_MULTICAST_HOPS is an int or a byte so we just try both.
         if (err == 0)
         {
