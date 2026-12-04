@@ -107,10 +107,13 @@
 #define DNSSD_API
 #endif
 
+/* May be predefined by a project embedding the client library (e.g. a libc) */
+#ifndef DNSSD_EXPORT
 #if (defined(__GNUC__) && (__GNUC__ >= 4))
 #define DNSSD_EXPORT __attribute__((visibility("default")))
 #else
 #define DNSSD_EXPORT
+#endif
 #endif
 
 #if defined(_WIN32)
