@@ -192,6 +192,52 @@ mDNSlocal void SockAddrTomDNSAddr(const struct sockaddr *const sa, mDNSAddr *ipA
 #pragma mark ***** Send and Receive
 #endif
 
+// Bind a socket to a specific network interface name using SO_BINDTODEVICE when supported.
+// On Linux kernels < 5.7 without CAP_NET_RAW (e.g. after dropping privileges to nobody),
+// SO_BINDTODEVICE fails with EPERM/EACCES; in that case fall back gracefully without binding.
+mDNSlocal void BindSocketToDevice(int fd, const char *ifName)
+{
+#if defined(SO_BINDTODEVICE)
+    static mDNSBool gBindToDevicePermDenied = mDNSfalse;
+
+    if (fd < 0 || ifName == NULL || ifName[0] == '\0' || gBindToDevicePermDenied)
+        return;
+
+    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifName, (socklen_t)(strlen(ifName) + 1)) < 0)
+    {
+        if (errno == EPERM || errno == EACCES)
+        {
+            gBindToDevicePermDenied = mDNStrue;
+            LogInfo("BindSocketToDevice: SO_BINDTODEVICE not permitted (%s); falling back to unbound sockets",
+                    strerror(errno));
+        }
+        else
+        {
+            LogInfo("BindSocketToDevice: SO_BINDTODEVICE failed on %s: %s", ifName, strerror(errno));
+        }
+    }
+#else
+    (void)fd;
+    (void)ifName;
+#endif
+}
+
+mDNSlocal PosixNetworkInterface *FindPosixInterfaceByID(const mDNS *const m, mDNSInterfaceID id)
+{
+    PosixNetworkInterface *intf;
+
+    if (m == NULL || id == mDNSInterface_Any)
+        return NULL;
+
+    for (intf = (PosixNetworkInterface *)m->HostInterfaces; intf != NULL;
+         intf = (PosixNetworkInterface *)intf->coreIntf.next)
+    {
+        if ((mDNSInterfaceID)intf == id)
+            return intf;
+    }
+    return NULL;
+}
+
 // mDNS core calls this routine when it needs to send a packet.
 mDNSexport mStatus mDNSPlatformSendUDP(const mDNS *const m, const void *const msg, const mDNSu8 *const end,
                                        mDNSInterfaceID InterfaceID, UDPSocket *src, const mDNSAddr *dst,
@@ -265,6 +311,11 @@ mDNSexport mStatus mDNSPlatformSendUDP(const mDNS *const m, const void *const ms
                 LogMsg("Can't create UDP socket: %s", strerror(errno));
                 return PosixErrorToStatus(errno);
             }
+
+            if (src->boundIfName[0] != '\0')
+                BindSocketToDevice(sock, src->boundIfName);
+            else if (thisIntf != NULL && thisIntf->intfName != NULL)
+                BindSocketToDevice(sock, thisIntf->intfName);
 
             // Randomize the port.
             if (src->randomizePort)
@@ -742,13 +793,7 @@ mDNSexport mStatus mDNSPlatformTCPConnect(TCPSocket *sock, const mDNSAddr *dst, 
     {
         PosixNetworkInterface *iface = (PosixNetworkInterface *)InterfaceID;
 #if defined(SO_BINDTODEVICE)
-        result = setsockopt(sock->events.fd,
-                            SOL_SOCKET, SO_BINDTODEVICE, iface->intfName, strlen(iface->intfName));
-        if (result < 0)
-        {
-            LogMsg("mDNSPlatformTCPConnect: SO_BINDTODEVICE failed on %s: %s", iface->intfName, strerror(errno));
-            return mStatus_BadParamErr;
-        }
+        BindSocketToDevice(sock->events.fd, iface->intfName);
 #else
         if (dst->type == mDNSAddrType_IPv4)
         {
@@ -2941,10 +2986,37 @@ mDNSexport mDNSBool mDNSPlatformInterfaceIsD2D(mDNSInterfaceID InterfaceID)
 
 mDNSexport void mDNSPlatformSetSocktOpt(void *sock, mDNSTransport_Type transType, mDNSAddr_Type addrType, const DNSQuestion *q)
 {
-    (void) sock;
-    (void) transType;
+    extern mDNS mDNSStorage;
+    PosixNetworkInterface *iface = NULL;
+    mDNSInterfaceID targetID = mDNSInterface_Any;
+
     (void) addrType;
-    (void) q;
+
+    if (sock == NULL || q == NULL)
+        return;
+
+    if (q->InterfaceID != mDNSInterface_Any)
+        targetID = q->InterfaceID;
+    else if (q->qDNSServer != NULL && q->qDNSServer->interface != mDNSInterface_Any)
+        targetID = q->qDNSServer->interface;
+
+    iface = FindPosixInterfaceByID(&mDNSStorage, targetID);
+    if (iface == NULL || iface->intfName == NULL || iface->intfName[0] == '\0')
+        return;
+
+    if (transType == mDNSTransport_UDP)
+    {
+        UDPSocket *udpSock = (UDPSocket *)sock;
+        mDNSPlatformStrLCopy(udpSock->boundIfName, iface->intfName, sizeof(udpSock->boundIfName));
+        if (udpSock->events.fd >= 0)
+            BindSocketToDevice(udpSock->events.fd, udpSock->boundIfName);
+    }
+    else if (transType == mDNSTransport_TCP)
+    {
+        TCPSocket *tcpSock = (TCPSocket *)sock;
+        if (tcpSock->events.fd >= 0)
+            BindSocketToDevice(tcpSock->events.fd, iface->intfName);
+    }
 }
 
 mDNSexport mDNSs32 mDNSPlatformGetPID(void)

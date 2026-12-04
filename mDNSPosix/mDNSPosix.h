@@ -20,6 +20,7 @@
 
 #include <signal.h>
 #include <sys/time.h>
+#include <net/if.h>
 
 #ifdef  __cplusplus
 extern "C" {
@@ -85,6 +86,7 @@ struct UDPSocket_struct
     mDNSAddr remoteAddress;
     mDNSIPPort remotePort;
     mDNSBool setup;
+    char boundIfName[IF_NAMESIZE];
     mDNSBool randomizePort;
 };
 
