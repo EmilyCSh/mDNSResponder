@@ -115,8 +115,11 @@ struct TCPListener_struct
 };
     
 #define uDNS_SERVERS_FILE "/etc/resolv.conf"
+#define uDNS_HOSTS_FILE   "/etc/hosts"
 extern int ParseDNSServers(mDNS *m, const char *filePath);
 extern int ParseSearchDomains(const char *filePath);
+extern void mDNSPlatformParseEtcHosts(mDNS *const m, const char *filePath);
+extern void mDNSPlatformClearEtcHosts(mDNS *const m);
 extern mStatus mDNSPlatformPosixRefreshInterfaceList(mDNS *const m);
 // See comment in implementation.
 

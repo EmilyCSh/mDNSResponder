@@ -91,6 +91,7 @@ mDNSlocal void mDNS_StatusCallback(mDNS *const m, mStatus result)
 
 static void Reconfigure(mDNS *m)
 {
+    mDNSPlatformParseEtcHosts(m, uDNS_HOSTS_FILE);
 #ifndef UNICAST_DISABLED
     ReadDDNSSettingsFromConfFile(m, CONFIG_FILE, &DynDNSHostname, &DynDNSZone, NULL);
     if (DynDNSHostname.c[0]) mDNS_AddDynDNSHostName(m, &DynDNSHostname, NULL, NULL);
@@ -232,6 +233,7 @@ int main(int argc, char **argv)
 
     LogMsg("%s stopping", mDNSResponderVersionString);
 
+    mDNSPlatformClearEtcHosts(&mDNSStorage);
     mDNS_Close(&mDNSStorage);
 
     if (udsserver_exit() < 0)

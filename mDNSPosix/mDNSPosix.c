@@ -956,11 +956,186 @@ mDNSexport void mDNSPlatformSetAllowSleep(mDNSBool allowSleep, const char *reaso
 #pragma mark - /etc/hosts support
 #endif
 
+typedef struct EtcHostsRecord
+{
+    AuthRecord ar;                  // MUST be first so FreeEtcHosts can free the struct
+    struct EtcHostsRecord *next;
+} EtcHostsRecord;
+
+static EtcHostsRecord *gEtcHostsRecords = NULL;
+
 mDNSexport void FreeEtcHosts(mDNS *const m, AuthRecord *const rr, mStatus result)
 {
-    (void)m;  // unused
-    (void)rr;
-    (void)result;
+    (void)m;
+    if (result == mStatus_MemFree)
+    {
+        EtcHostsRecord *rec = (EtcHostsRecord *)rr->RecordContext;
+        mdns_free(rec);
+    }
+}
+
+mDNSexport void mDNSPlatformClearEtcHosts(mDNS *const m)
+{
+    EtcHostsRecord *rec = gEtcHostsRecords;
+    gEtcHostsRecords = NULL;
+    while (rec != NULL)
+    {
+        EtcHostsRecord *next = rec->next;
+        mDNS_Deregister(m, &rec->ar);
+        rec = next;
+    }
+}
+
+mDNSlocal void RegisterEtcHostsRecord(mDNS *const m, const domainname *name, mDNSu16 rrtype,
+                                      const mDNSAddr *addr, const domainname *ptrTarget)
+{
+    EtcHostsRecord *rec;
+    mStatus err;
+
+    rec = (EtcHostsRecord *)mdns_calloc(1, sizeof(*rec));
+    if (rec == NULL)
+    {
+        LogMsg("RegisterEtcHostsRecord: out of memory");
+        return;
+    }
+
+    mDNS_SetupResourceRecord(&rec->ar, mDNSNULL, mDNSInterface_LocalOnly, rrtype, 120,
+                             kDNSRecordTypeShared, AuthRecordLocalOnly, FreeEtcHosts, rec);
+    AssignDomainName(&rec->ar.namestorage, name);
+
+    if (rrtype == kDNSType_A)
+    {
+        rec->ar.resrec.rdata->u.ipv4 = addr->ip.v4;
+    }
+#if HAVE_IPV6
+    else if (rrtype == kDNSType_AAAA)
+    {
+        rec->ar.resrec.rdata->u.ipv6 = addr->ip.v6;
+    }
+#endif
+    else if (rrtype == kDNSType_PTR)
+    {
+        AssignDomainName(&rec->ar.resrec.rdata->u.name, ptrTarget);
+    }
+    else
+    {
+        mdns_free(rec);
+        return;
+    }
+
+    err = mDNS_Register(m, &rec->ar);
+    if (err == mStatus_NoError)
+    {
+        rec->next = gEtcHostsRecords;
+        gEtcHostsRecords = rec;
+    }
+    else
+    {
+        mdns_free(rec);
+    }
+}
+
+mDNSlocal void BuildReverseIPv4Name(domainname *dst, const mDNSv4Addr *v4)
+{
+    char rev[64];
+    snprintf(rev, sizeof(rev), "%u.%u.%u.%u.in-addr.arpa.",
+             v4->b[3], v4->b[2], v4->b[1], v4->b[0]);
+    MakeDomainNameFromDNSNameString(dst, rev);
+}
+
+#if HAVE_IPV6
+mDNSlocal void BuildReverseIPv6Name(domainname *dst, const mDNSv6Addr *v6)
+{
+    static const char hex[] = "0123456789abcdef";
+    char rev[128];
+    char *p = rev;
+    int i;
+    for (i = 15; i >= 0; i--)
+    {
+        *p++ = hex[v6->b[i] & 0x0F];
+        *p++ = '.';
+        *p++ = hex[(v6->b[i] >> 4) & 0x0F];
+        *p++ = '.';
+    }
+    memcpy(p, "ip6.arpa.", sizeof("ip6.arpa."));
+    MakeDomainNameFromDNSNameString(dst, rev);
+}
+#endif
+
+mDNSexport void mDNSPlatformParseEtcHosts(mDNS *const m, const char *filePath)
+{
+    FILE *fp;
+    char line[1024];
+
+    mDNSPlatformClearEtcHosts(m);
+
+    fp = fopen(filePath, "r");
+    if (fp == NULL)
+        return;
+
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+        char *comment;
+        char *saveptr = NULL;
+        char *ipStr;
+        char *hostStr;
+        char *zone;
+        mDNSAddr addr;
+        mDNSu16 rrtype;
+        mDNSBool registeredPTR = mDNSfalse;
+
+        comment = strchr(line, '#');
+        if (comment != NULL) *comment = '\0';
+
+        ipStr = strtok_r(line, " \t\r\n", &saveptr);
+        if (ipStr == NULL) continue;
+
+        zone = strchr(ipStr, '%');
+        if (zone != NULL) *zone = '\0';
+
+        mDNSPlatformMemZero(&addr, sizeof(addr));
+        if (inet_pton(AF_INET, ipStr, &addr.ip.v4) == 1)
+        {
+            addr.type = mDNSAddrType_IPv4;
+            rrtype = kDNSType_A;
+        }
+#if HAVE_IPV6
+        else if (inet_pton(AF_INET6, ipStr, &addr.ip.v6) == 1)
+        {
+            addr.type = mDNSAddrType_IPv6;
+            rrtype = kDNSType_AAAA;
+        }
+#endif
+        else
+        {
+            continue;
+        }
+
+        while ((hostStr = strtok_r(NULL, " \t\r\n", &saveptr)) != NULL)
+        {
+            domainname dname;
+            if (!MakeDomainNameFromDNSNameString(&dname, hostStr) || dname.c[0] == 0)
+                continue;
+
+            RegisterEtcHostsRecord(m, &dname, rrtype, &addr, mDNSNULL);
+
+            if (!registeredPTR)
+            {
+                domainname revname;
+                if (addr.type == mDNSAddrType_IPv4)
+                    BuildReverseIPv4Name(&revname, &addr.ip.v4);
+#if HAVE_IPV6
+                else
+                    BuildReverseIPv6Name(&revname, &addr.ip.v6);
+#endif
+                if (revname.c[0] != 0)
+                    RegisterEtcHostsRecord(m, &revname, kDNSType_PTR, mDNSNULL, &dname);
+                registeredPTR = mDNStrue;
+            }
+        }
+    }
+
+    fclose(fp);
 }
 
 
