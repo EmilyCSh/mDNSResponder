@@ -90,6 +90,10 @@ static void syslog( int priority, const char * message, ...)
     #include <syslog.h>
     #include <sys/uio.h>
 
+    // Writing to a socket whose peer (the daemon) has gone away must not raise SIGPIPE in the client process
+    #ifndef MSG_NOSIGNAL
+        #define MSG_NOSIGNAL 0
+    #endif
     #ifndef SOCK_CLOEXEC
         #define SOCK_CLOEXEC 0
     #endif
@@ -416,7 +420,11 @@ static int write_all(dnssd_sock_t sd, char *buf, size_t len)
     //if (send(sd, buf, len, MSG_WAITALL) != len) return write_all_fail;
     while (len)
     {
+#if defined(_WIN32)
         ssize_t num_written = send(sd, buf, (long)len, 0);
+#else
+        ssize_t num_written = send(sd, buf, len, MSG_NOSIGNAL);
+#endif
         if (num_written < 0 || (size_t)num_written > len)
         {
             // Check whether socket has gone defunct,
@@ -1145,7 +1153,7 @@ static DNSServiceErrorType deliver_request(ipc_msg_hdr *hdr, DNSServiceOp *sdr)
                (long)((char*)CMSG_DATA(cmsg) + 4 - cbuf));
 #endif // DEBUG_64BIT_SCM_RIGHTS
 
-        if (sendmsg(sdr->sockfd, &msg, 0) < 0)
+        if (sendmsg(sdr->sockfd, &msg, MSG_NOSIGNAL) < 0)
         {
             syslog(LOG_WARNING, "dnssd_clientstub deliver_request ERROR: sendmsg failed read sd=%d write sd=%d errno %d (%s)",
                    errsd, listenfd, dnssd_errno, dnssd_strerror(dnssd_errno));
@@ -2299,7 +2307,17 @@ DNSServiceErrorType DNSServiceSendQueuedRequestsInternal(DNSServiceRef sdr)
             i++;
         }
     }
+#if defined(_WIN32)
     bytesWritten = writev(sdr->sockfd, iov, numMsg);
+#else
+    {
+        struct msghdr mh;
+        memset(&mh, 0, sizeof(mh));
+        mh.msg_iov    = iov;
+        mh.msg_iovlen = numMsg;
+        bytesWritten = sendmsg(sdr->sockfd, &mh, MSG_NOSIGNAL);
+    }
+#endif
     if (bytesWritten != totalLength)
     {
         syslog(LOG_WARNING,"DNSServiceSendQueuedRequestsInternal ERROR: writev(fd:%d, written:%zd, total:%zd bytes) failed, errno[%d]:%s",
