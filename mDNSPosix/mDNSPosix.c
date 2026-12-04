@@ -31,6 +31,8 @@
 #include <syslog.h>
 #include <stdarg.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <sys/time.h>
 #include <sys/socket.h>
@@ -858,20 +860,17 @@ mDNSexport long mDNSPlatformReadTCP(TCPSocket *sock, void *buf, unsigned long bu
 
 mDNSexport mDNSBool mDNSPlatformTCPWritable(TCPSocket *sock)
 {
-    fd_set w;
-    int nfds = sock->events.fd + 1;
+    struct pollfd pfd;
     int count;
-    struct timeval tv;
 
-    if (nfds > FD_SETSIZE)
-    {
-        LogMsg("ERROR: mDNSPlatformTCPWritable called on an fd that won't fit in an fd_set.");
-        return mDNStrue; // hope for the best?
-    }
-    FD_SET(sock->events.fd, &w);
-    tv.tv_sec = tv.tv_usec = 0;
-    count = select(nfds, NULL, &w, NULL, &tv);
-    if (count > 0)
+    if (sock->events.fd < 0)
+        return mDNSfalse;
+
+    pfd.fd = sock->events.fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    count = poll(&pfd, 1, 0);
+    if (count > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP)))
     {
         return mDNStrue;
     }
@@ -1930,20 +1929,21 @@ mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m)
 mDNSlocal void InterfaceChangeCallback(int fd, void *context)
 {
     IfChangeRec     *pChgRec = (IfChangeRec*) context;
-    fd_set readFDs;
+    struct pollfd pfd;
     mDNSu32 changedInterfaces = 0;
-    struct timeval zeroTimeout = { 0, 0 };
 
     (void)fd; // Unused
 
-    FD_ZERO(&readFDs);
-    FD_SET(pChgRec->NotifySD, &readFDs);
+    pfd.fd = pChgRec->NotifySD;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
 
     do
     {
         changedInterfaces |= ProcessRoutingNotification(pChgRec->NotifySD, pChgRec->mDNS);
+        pfd.revents = 0;
     }
-    while (0 < select(pChgRec->NotifySD + 1, &readFDs, (fd_set*) NULL, (fd_set*) NULL, &zeroTimeout));
+    while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN));
 
     // Currently we rebuild the entire interface list whenever any interface change is
     // detected. If this ever proves to be a performance issue in a multi-homed
@@ -2356,6 +2356,8 @@ mDNSexport mDNSs32 mDNSPlatformGetPID(void)
 
 mDNSlocal void mDNSPosixAddToFDSet(int *nfds, fd_set *readfds, int s)
 {
+    if (s < 0 || s >= (int)FD_SETSIZE)
+        return;
     if (*nfds < s + 1) *nfds = s + 1;
     FD_SET(s, readfds);
 }
@@ -2384,6 +2386,8 @@ mDNSlocal void mDNSPosixGetFDSetForSelect(mDNS *m, int *nfds, fd_set *readfds, f
     // to initialize their FD sets first and then call mDNSPosixGetFDSet()
     for (iSource = gEventSources; iSource; iSource = iSource->next)
     {
+        if (iSource->fd < 0 || iSource->fd >= (int)FD_SETSIZE)
+            continue;
         if (iSource->readCallback != NULL)
             FD_SET(iSource->fd, readfds);
         if (iSource->writeCallback != NULL)
@@ -2482,14 +2486,14 @@ mDNSlocal void requestIOEvents(PosixEventSource *newSource, const char *taskName
 {
     PosixEventSource **epp = &gEventSources;
 
-    if (newSource->fd >= (int) FD_SETSIZE || newSource->fd < 0)
+    if (newSource->fd < 0)
     {
-        LogMsg("requestIOEvents called with fd %d > FD_SETSIZE %d.", newSource->fd, FD_SETSIZE);
+        LogMsg("requestIOEvents called with invalid fd %d.", newSource->fd);
         assert(0);
     }
     if (callback == NULL)
     {
-        LogMsg("requestIOEvents called no callback.", newSource->fd, FD_SETSIZE);
+        LogMsg("requestIOEvents called with no callback for fd %d.", newSource->fd);
         assert(0);
     }
 
@@ -2634,44 +2638,210 @@ mStatus mDNSPosixIgnoreSignalInEventLoop(int signum)
     return err;
 }
 
+typedef enum
+{
+    PosixPollKind_Unicast4,
+    PosixPollKind_Unicast6,
+    PosixPollKind_Multicast4,
+    PosixPollKind_Multicast6,
+    PosixPollKind_EventSource
+} PosixPollKind;
+
+typedef struct
+{
+    PosixPollKind kind;
+    void *ptr;
+} PosixPollMeta;
+
+static struct pollfd *gPollFDs = NULL;
+static PosixPollMeta *gPollMeta = NULL;
+static size_t gPollCapacity = 0;
+
+mDNSlocal mDNSBool EnsurePollCapacity(size_t needed)
+{
+    if (needed <= gPollCapacity)
+        return mDNStrue;
+
+    size_t newCap = gPollCapacity ? gPollCapacity * 2 : 64;
+    while (newCap < needed)
+        newCap *= 2;
+
+    struct pollfd *newFDs = (struct pollfd *)realloc(gPollFDs, newCap * sizeof(*newFDs));
+    if (newFDs == NULL)
+        return mDNSfalse;
+    gPollFDs = newFDs;
+
+    PosixPollMeta *newMeta = (PosixPollMeta *)realloc(gPollMeta, newCap * sizeof(*newMeta));
+    if (newMeta == NULL)
+        return mDNSfalse;
+    gPollMeta = newMeta;
+
+    gPollCapacity = newCap;
+    return mDNStrue;
+}
+
 // Do a single pass through the attendent event sources and dispatch any found to their callbacks.
 // Return as soon as internal timeout expires, or a signal we're listening for is received.
 mStatus mDNSPosixRunEventLoopOnce(mDNS *m, const struct timeval *pTimeout,
                                   sigset_t *pSignalsReceived, mDNSBool *pDataDispatched)
 {
-    fd_set listenFDs;
-    fd_set writeFDs;
-    int numFDs = 0, numReady;
-    struct timeval timeout = *pTimeout;
+    PosixNetworkInterface *info;
+    PosixEventSource *iSource;
+    size_t nfds = 0;
+    int numReady;
+    int timeout_ms;
 
-    // 1. Set up the fd_set as usual here.
-    // This example client has no file descriptors of its own,
-    // but a real application would call FD_SET to add them to the set here
-    FD_ZERO(&listenFDs);
-    FD_ZERO(&writeFDs);
+    // Build pollfd array for all active sockets and event sources.
+    if (m->p->unicastSocket4 != -1)
+    {
+        if (EnsurePollCapacity(nfds + 1))
+        {
+            gPollFDs[nfds].fd = m->p->unicastSocket4;
+            gPollFDs[nfds].events = POLLIN;
+            gPollFDs[nfds].revents = 0;
+            gPollMeta[nfds].kind = PosixPollKind_Unicast4;
+            gPollMeta[nfds].ptr = NULL;
+            nfds++;
+        }
+    }
+#if HAVE_IPV6
+    if (m->p->unicastSocket6 != -1)
+    {
+        if (EnsurePollCapacity(nfds + 1))
+        {
+            gPollFDs[nfds].fd = m->p->unicastSocket6;
+            gPollFDs[nfds].events = POLLIN;
+            gPollFDs[nfds].revents = 0;
+            gPollMeta[nfds].kind = PosixPollKind_Unicast6;
+            gPollMeta[nfds].ptr = NULL;
+            nfds++;
+        }
+    }
+#endif
 
-    // 2. Set up the timeout.
-    // MainLoop has already called mDNS_Execute and udsserver_idle, so the timeout we
-    // were passed is already set up.
+    for (info = (PosixNetworkInterface *)(m->HostInterfaces); info != NULL;
+         info = (PosixNetworkInterface *)(info->coreIntf.next))
+    {
+        if (info->multicastSocket4 != -1 && EnsurePollCapacity(nfds + 1))
+        {
+            gPollFDs[nfds].fd = info->multicastSocket4;
+            gPollFDs[nfds].events = POLLIN;
+            gPollFDs[nfds].revents = 0;
+            gPollMeta[nfds].kind = PosixPollKind_Multicast4;
+            gPollMeta[nfds].ptr = info;
+            nfds++;
+        }
+#if HAVE_IPV6
+        if (info->multicastSocket6 != -1 && EnsurePollCapacity(nfds + 1))
+        {
+            gPollFDs[nfds].fd = info->multicastSocket6;
+            gPollFDs[nfds].events = POLLIN;
+            gPollFDs[nfds].revents = 0;
+            gPollMeta[nfds].kind = PosixPollKind_Multicast6;
+            gPollMeta[nfds].ptr = info;
+            nfds++;
+        }
+#endif
+    }
 
-    // Include the sockets that are listening to the wire in our select() set
-    mDNSPosixGetFDSetForSelect(m, &numFDs, &listenFDs, &writeFDs);
-    numReady = select(numFDs, &listenFDs, &writeFDs, (fd_set*) NULL, &timeout);
+    for (iSource = gEventSources; iSource != NULL; iSource = iSource->next)
+    {
+        short ev = 0;
+        if (iSource->readCallback != NULL)  ev |= POLLIN;
+        if (iSource->writeCallback != NULL) ev |= POLLOUT;
+        if (ev != 0 && iSource->fd >= 0 && EnsurePollCapacity(nfds + 1))
+        {
+            gPollFDs[nfds].fd = iSource->fd;
+            gPollFDs[nfds].events = ev;
+            gPollFDs[nfds].revents = 0;
+            gPollMeta[nfds].kind = PosixPollKind_EventSource;
+            gPollMeta[nfds].ptr = iSource;
+            nfds++;
+        }
+    }
+
+    // Convert struct timeval to poll() timeout in milliseconds.
+    if (pTimeout->tv_sec <= 0 && pTimeout->tv_usec <= 0)
+    {
+        timeout_ms = 0;
+    }
+    else if (pTimeout->tv_sec >= INT_MAX / 1000)
+    {
+        timeout_ms = INT_MAX;
+    }
+    else
+    {
+        timeout_ms = (int)(pTimeout->tv_sec * 1000 + (pTimeout->tv_usec + 999) / 1000);
+    }
+
+    numReady = poll(gPollFDs, (nfds_t)nfds, timeout_ms);
 
     if (numReady > 0)
     {
-        mDNSPosixProcessFDSet(m, &listenFDs, &writeFDs);
+        size_t i;
+        for (i = 0; i < nfds; i++)
+        {
+            short revents = gPollFDs[i].revents;
+            if (revents == 0)
+                continue;
+
+            if (revents & POLLNVAL)
+            {
+                LogMsg("mDNSPosixRunEventLoopOnce: POLLNVAL on fd %d", gPollFDs[i].fd);
+                continue;
+            }
+
+            switch (gPollMeta[i].kind)
+            {
+                case PosixPollKind_Unicast4:
+                    if (revents & (POLLIN | POLLERR | POLLHUP))
+                        SocketDataReady(m, NULL, gPollFDs[i].fd, NULL);
+                    break;
+                case PosixPollKind_Unicast6:
+#if HAVE_IPV6
+                    if (revents & (POLLIN | POLLERR | POLLHUP))
+                        SocketDataReady(m, NULL, gPollFDs[i].fd, NULL);
+#endif
+                    break;
+                case PosixPollKind_Multicast4:
+                case PosixPollKind_Multicast6:
+                    if (revents & (POLLIN | POLLERR | POLLHUP))
+                        SocketDataReady(m, (PosixNetworkInterface *)gPollMeta[i].ptr, gPollFDs[i].fd, NULL);
+                    break;
+                case PosixPollKind_EventSource:
+                {
+                    PosixEventSource *src = (PosixEventSource *)gPollMeta[i].ptr;
+                    if (src->readCallback != NULL && (revents & (POLLIN | POLLERR | POLLHUP)))
+                    {
+                        src->readCallback(src->fd, src->readContext);
+                        goto done_dispatch; // in case callback modified gEventSources
+                    }
+                    else if (src->writeCallback != NULL && (revents & (POLLOUT | POLLERR | POLLHUP)))
+                    {
+                        mDNSPosixEventCallback writeCallback = src->writeCallback;
+                        // Write events are one-shot: reset before calling callback.
+                        src->writeCallback = NULL;
+                        writeCallback(src->fd, src->writeContext);
+                        goto done_dispatch; // in case callback modified gEventSources
+                    }
+                    break;
+                }
+            }
+        }
+done_dispatch:
         *pDataDispatched = mDNStrue;
     }
     else if (numReady < 0)
     {
-	if (errno != EINTR) {
+        if (errno != EINTR)
+        {
             // This should never happen, represents a coding error, and is not recoverable, since
             // we'll just sit here spinning and never receive another event.   The usual reason for
             // it to happen is that an FD was closed but not removed from the event list.
-            LogMsg("select failed: %s", strerror(errno));
+            LogMsg("poll failed: %s", strerror(errno));
             abort();
         }
+        *pDataDispatched = mDNSfalse;
     }
     else
         *pDataDispatched = mDNSfalse;
