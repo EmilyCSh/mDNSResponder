@@ -1,0 +1,65 @@
+name: Alpine build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.arch }} / ${{ matrix.compiler }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - x86_64
+          - aarch64
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+        compiler:
+          - gcc
+          - clang
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build in Alpine
+        env:
+          CC: ${{ matrix.compiler }}
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/src" \
+            --workdir /src \
+            --env CC \
+            alpine:edge \
+            sh -ec '
+              apk add --no-cache \
+                build-base \
+                clang \
+                linux-headers
+
+              # nss_mdns (OPTIONALTARG) is glibc-only
+              make -C mDNSPosix -j"$(nproc)" \
+                os=linux tls=no CC="$CC" LD="$CC" OPTIONALTARG=
+
+              mkdir -p dist/bin dist/sbin dist/lib dist/include
+              cp mDNSPosix/build/prod/mdnsd dist/sbin/
+              cp Clients/build/dns-sd \
+                mDNSPosix/build/prod/mDNSClientPosix \
+                mDNSPosix/build/prod/mDNSResponderPosix \
+                mDNSPosix/build/prod/mDNSProxyResponderPosix \
+                mDNSPosix/build/prod/mDNSNetMonitor \
+                dist/bin/
+              cp mDNSPosix/build/prod/libdns_sd.so dist/lib/
+              cp mDNSShared/dns_sd.h dist/include/
+            '
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: mDNSResponder-alpine-${{ matrix.arch }}-${{ matrix.compiler }}
+          path: dist/
+          if-no-files-found: error
