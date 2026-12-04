@@ -1169,11 +1169,113 @@ mDNSexport mDNSBool mDNSPlatformSetDNSConfig(mDNSBool setservers, mDNSBool setse
 
 mDNSexport mStatus mDNSPlatformGetPrimaryInterface(mDNSAddr * v4, mDNSAddr * v6, mDNSAddr * router)
 {
+#if defined(TARGET_OS_LINUX) && TARGET_OS_LINUX
+    char primaryIface[IF_NAMESIZE] = "";
+    unsigned long bestMetric = ULONG_MAX;
+    uint32_t bestGateway = 0;
+    mDNSBool foundRoute = mDNSfalse;
+    mDNSBool foundV4 = mDNSfalse;
+    mDNSBool foundV6 = mDNSfalse;
+    FILE *fp;
+    struct ifaddrs *ifaList = NULL;
+
+    if (v4)     *v4     = zeroAddr;
+    if (v6)     *v6     = zeroAddr;
+    if (router) *router = zeroAddr;
+
+    // Find default IPv4 route with lowest metric from /proc/net/route
+    fp = fopen("/proc/net/route", "r");
+    if (fp != NULL)
+    {
+        char line[256];
+        // Skip header line
+        if (fgets(line, sizeof(line), fp) != NULL)
+        {
+            while (fgets(line, sizeof(line), fp) != NULL)
+            {
+                char iface[IF_NAMESIZE];
+                unsigned long dest, gw, flags, refcnt, use, metric, mask;
+                if (sscanf(line, "%15s %lx %lx %lx %lu %lu %lu %lx",
+                           iface, &dest, &gw, &flags, &refcnt, &use, &metric, &mask) == 8)
+                {
+                    // RTF_UP == 0x1; default route has dest == 0 && mask == 0
+                    if (dest == 0 && mask == 0 && (flags & 0x1))
+                    {
+                        if (!foundRoute || metric < bestMetric)
+                        {
+                            foundRoute = mDNStrue;
+                            bestMetric = metric;
+                            bestGateway = (uint32_t)gw;
+                            mDNSPlatformStrLCopy(primaryIface, iface, sizeof(primaryIface));
+                        }
+                    }
+                }
+            }
+        }
+        fclose(fp);
+    }
+
+    if (foundRoute && router != NULL && bestGateway != 0)
+    {
+        router->type = mDNSAddrType_IPv4;
+        router->ip.v4.NotAnInteger = bestGateway;
+    }
+
+    if (getifaddrs(&ifaList) == 0)
+    {
+        // Pass 0: prefer addresses on primaryIface; Pass 1: fallback to any up non-loopback interface
+        int pass;
+        for (pass = (foundRoute ? 0 : 1); pass < 2; pass++)
+        {
+            struct ifaddrs *ifa;
+            for (ifa = ifaList; ifa != NULL; ifa = ifa->ifa_next)
+            {
+                if (ifa->ifa_addr == NULL || ifa->ifa_name == NULL) continue;
+                if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+                if (pass == 0 && strcmp(ifa->ifa_name, primaryIface) != 0) continue;
+
+                if (v4 != NULL && !foundV4 && ifa->ifa_addr->sa_family == AF_INET)
+                {
+                    const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+                    mDNSv4Addr candidate;
+                    candidate.NotAnInteger = sin->sin_addr.s_addr;
+                    if (!mDNSIPv4AddressIsZero(candidate) && !mDNSv4AddressIsLinkLocal(&candidate))
+                    {
+                        v4->type = mDNSAddrType_IPv4;
+                        v4->ip.v4 = candidate;
+                        foundV4 = mDNStrue;
+                    }
+                }
+#if HAVE_IPV6
+                else if (v6 != NULL && !foundV6 && ifa->ifa_addr->sa_family == AF_INET6)
+                {
+                    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+                    if (!IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) &&
+                        !IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) &&
+                        !IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) &&
+                        !IN6_IS_ADDR_MULTICAST(&sin6->sin6_addr))
+                    {
+                        v6->type = mDNSAddrType_IPv6;
+                        memcpy(v6->ip.v6.b, &sin6->sin6_addr, sizeof(v6->ip.v6.b));
+                        foundV6 = mDNStrue;
+                    }
+                }
+#endif
+            }
+            if ((v4 == NULL || foundV4) && (v6 == NULL || foundV6))
+                break;
+        }
+        freeifaddrs(ifaList);
+    }
+
+    return (foundV4 || foundV6) ? mStatus_NoError : mStatus_UnsupportedErr;
+#else
     (void) v4;
     (void) v6;
     (void) router;
 
     return mStatus_UnsupportedErr;
+#endif
 }
 
 mDNSexport void mDNSPlatformDynDNSHostNameStatusChanged(const domainname *const dname, const mStatus status)
@@ -2159,10 +2261,13 @@ mDNSlocal mStatus OpenIfNotifySocket(int *pFD)
     // Configure read to be non-blocking because inbound msg size is not known in advance
     (void) fcntl(sock, F_SETFL, O_NONBLOCK);
 
-    /* Subscribe the socket to Link & IP addr notifications. */
+    /* Subscribe the socket to Link, IP addr, and Route notifications. */
     mDNSPlatformMemZero(&snl, sizeof snl);
     snl.nl_family = AF_NETLINK;
-    snl.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
+    snl.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE;
+#if HAVE_IPV6
+    snl.nl_groups |= RTMGRP_IPV6_ROUTE;
+#endif
     ret = bind(sock, (struct sockaddr *) &snl, sizeof snl);
     if (0 == ret)
         *pFD = sock;
@@ -2186,6 +2291,8 @@ mDNSlocal char const * NLMsgTypeName(uint16_t type)
         CASE_ENUM_NAME(RTM_DELLINK);
         CASE_ENUM_NAME(RTM_NEWADDR);
         CASE_ENUM_NAME(RTM_DELADDR);
+        CASE_ENUM_NAME(RTM_NEWROUTE);
+        CASE_ENUM_NAME(RTM_DELROUTE);
     }
     return "???";
 }
@@ -2214,9 +2321,10 @@ mDNSlocal void MarkInterfaceMask(mDNSu32 *mask, int ifindex)
     *mask |= (0 < ifindex && ifindex < 32) ? (mDNSu32)1 << ifindex : 1;
 }
 
-mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m)
+mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m, mDNSBool *routeChanged)
 // Read through the messages on sd and if any indicate that any interface records should
 // be torn down and rebuilt, return affected indices as a bitmask. Otherwise return 0.
+// Sets *routeChanged if a main unicast routing table change was observed.
 {
     ssize_t readCount;
     char buff[4096];
@@ -2227,12 +2335,14 @@ mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m)
     readCount = recv(sd, buff, sizeof(buff), MSG_TRUNC);
     if (readCount < 0)
     {
-        LogMsg("netlink recv failed: %s", strerror(errno));
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            LogMsg("netlink recv failed: %s", strerror(errno));
         return 0;
     }
     if (readCount > (ssize_t)sizeof(buff))
     {
         LogMsg("netlink recv truncated: %ld", (long int)readCount);
+        if (routeChanged) *routeChanged = mDNStrue;
         return UINT32_MAX; // assume we have missed a relevant event
     }
 
@@ -2325,6 +2435,14 @@ mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m)
 
             if (!ignore) MarkInterfaceMask(&result, pIfAddr->ifa_index);
         }
+        else if (pNLMsg->nlmsg_type == RTM_NEWROUTE || pNLMsg->nlmsg_type == RTM_DELROUTE)
+        {
+            struct rtmsg *pRt = NLMSG_DATA(pNLMsg);
+            if (pRt->rtm_table == RT_TABLE_MAIN && pRt->rtm_type == RTN_UNICAST)
+            {
+                if (routeChanged) *routeChanged = mDNStrue;
+            }
+        }
 
         pNLMsg = NLMSG_NEXT(pNLMsg, len);
     }
@@ -2361,7 +2479,7 @@ mDNSlocal void      PrintRoutingSocketMsg(const struct ifa_msghdr *pRSMsg)
 }
 #endif
 
-mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m)
+mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m, mDNSBool *routeChanged)
 // Read through the messages on sd and if any indicate that any interface records should
 // be torn down and rebuilt, return affected indices as a bitmask. Otherwise return 0.
 {
@@ -2371,6 +2489,7 @@ mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m)
     mDNSu32 result = 0;
 
     (void)m; // Unused
+    (void)routeChanged;
 
     readCount = read(sd, buff, sizeof buff);
     if (readCount < (ssize_t) sizeof(struct ifa_msghdr))
@@ -2401,6 +2520,7 @@ mDNSlocal void InterfaceChangeCallback(int fd, void *context)
     IfChangeRec     *pChgRec = (IfChangeRec*) context;
     struct pollfd pfd;
     mDNSu32 changedInterfaces = 0;
+    mDNSBool routeChanged = mDNSfalse;
 
     (void)fd; // Unused
 
@@ -2410,7 +2530,7 @@ mDNSlocal void InterfaceChangeCallback(int fd, void *context)
 
     do
     {
-        changedInterfaces |= ProcessRoutingNotification(pChgRec->NotifySD, pChgRec->mDNS);
+        changedInterfaces |= ProcessRoutingNotification(pChgRec->NotifySD, pChgRec->mDNS, &routeChanged);
         pfd.revents = 0;
     }
     while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN));
@@ -2420,6 +2540,14 @@ mDNSlocal void InterfaceChangeCallback(int fd, void *context)
     // configuration, more care should be paid to changedInterfaces.
     if (changedInterfaces)
         mDNSPlatformPosixRefreshInterfaceList(pChgRec->mDNS);
+
+    if (changedInterfaces || routeChanged)
+    {
+#ifndef UNICAST_DISABLED
+        uDNS_SetupDNSConfig(pChgRec->mDNS);
+#endif
+        mDNS_ConfigChanged(pChgRec->mDNS);
+    }
 }
 
 // Register with either a Routing Socket or RtNetLink to listen for interface changes.
