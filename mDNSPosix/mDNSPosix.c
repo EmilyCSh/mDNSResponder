@@ -81,6 +81,34 @@ static sigset_t gEventSignals;                  // Signals which were received w
 
 static PosixNetworkInterface *gRecentInterfaces;
 
+#if HAVE_IPV6
+// Zone of each link-local DNS server from resolv.conf; the core's mDNSAddr has no scope id.
+#define MAX_LINKLOCAL_DNS_SERVERS 8
+static struct
+{
+    mDNSv6Addr addr;
+    char zone[IF_NAMESIZE];
+} gLinkLocalDNSServers[MAX_LINKLOCAL_DNS_SERVERS];
+static int gNumLinkLocalDNSServers;
+
+mDNSlocal mDNSu32 LinkLocalDNSServerScope(const mDNSv6Addr *addr)
+{
+    int i;
+    for (i = 0; i < gNumLinkLocalDNSServers; i++)
+    {
+        if (mDNSSameIPv6Address(gLinkLocalDNSServers[i].addr, *addr))
+        {
+            const char *zone = gLinkLocalDNSServers[i].zone;
+            char *end;
+            unsigned long idx = if_nametoindex(zone);
+            if (!idx) idx = strtoul(zone, &end, 10), idx = *end ? 0 : idx;
+            return (mDNSu32)idx;
+        }
+    }
+    return 0;
+}
+#endif
+
 // ***************************************************************************
 // Globals (for debugging)
 
@@ -205,6 +233,8 @@ mDNSexport mStatus mDNSPlatformSendUDP(const mDNS *const m, const void *const ms
         sin6->sin6_family         = AF_INET6;
         sin6->sin6_port           = dstPort.NotAnInteger;
         sin6->sin6_addr           = *(struct in6_addr*)&dst->ip.v6;
+        if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr))
+            sin6->sin6_scope_id   = thisIntf ? (uint32_t)thisIntf->index : LinkLocalDNSServerScope(&dst->ip.v6);
         sendingsocket             = thisIntf ? thisIntf->multicastSocket6 : m->p->unicastSocket6;
     }
 #endif
@@ -760,6 +790,11 @@ mDNSexport mStatus mDNSPlatformTCPConnect(TCPSocket *sock, const mDNSAddr *dst, 
         len = sizeof (struct sockaddr_in6);
         addr.sin6.sin6_port = dstport.NotAnInteger;
         memcpy(&addr.sin6.sin6_addr.s6_addr, &dst->ip.v6, sizeof addr.sin6.sin6_addr.s6_addr);
+#if HAVE_IPV6
+        if (IN6_IS_ADDR_LINKLOCAL(&addr.sin6.sin6_addr))
+            addr.sin6.sin6_scope_id = InterfaceID ? (uint32_t)((PosixNetworkInterface *)InterfaceID)->index
+                                                  : LinkLocalDNSServerScope(&dst->ip.v6);
+#endif
     }
 #ifndef NOT_HAVE_SA_LEN
     addr.sa.sa_len = len;
@@ -991,6 +1026,9 @@ mDNSexport int ParseDNSServers(mDNS *m, const char *filePath)
     int numOfServers = 0;
     FILE *fp = fopen(filePath, "r");
     if (fp == NULL) return -1;
+#if HAVE_IPV6
+    gNumLinkLocalDNSServers = 0;
+#endif
     while (fgets(line,sizeof(line),fp))
     {
         struct in_addr ina;
@@ -1010,9 +1048,23 @@ mDNSexport int ParseDNSServers(mDNS *m, const char *filePath)
         {
             struct in6_addr in6;
             mDNSAddr DNSAddr;
-            // Link-local servers need a scope id, which the unicast socket doesn't carry
-            if (strchr(nameserver, '%') || inet_pton(AF_INET6, nameserver, &in6) != 1 || IN6_IS_ADDR_LINKLOCAL(&in6))
+            char *zone = strchr(nameserver, '%');
+            if (zone) *zone++ = '\0';
+            if (inet_pton(AF_INET6, nameserver, &in6) != 1)
                 continue;
+            if (IN6_IS_ADDR_LINKLOCAL(&in6))
+            {
+                if (!zone || !*zone || strlen(zone) >= IF_NAMESIZE)
+                {
+                    LogMsg("ParseDNSServers: ignoring link-local DNS server %s without a valid zone", nameserver);
+                    continue;
+                }
+                if (gNumLinkLocalDNSServers == MAX_LINKLOCAL_DNS_SERVERS)
+                    continue;
+                memcpy(gLinkLocalDNSServers[gNumLinkLocalDNSServers].addr.b, &in6, sizeof(in6));
+                strcpy(gLinkLocalDNSServers[gNumLinkLocalDNSServers].zone, zone);
+                gNumLinkLocalDNSServers++;
+            }
             DNSAddr.type = mDNSAddrType_IPv6;
             memcpy(DNSAddr.ip.v6.b, &in6, sizeof(DNSAddr.ip.v6.b));
             mDNS_AddDNSServer(m, NULL, mDNSInterface_Any, 0, &DNSAddr, UnicastDNSPort, kScopeNone, 0, mDNSfalse, mDNSfalse, mDNSfalse, mDNSfalse, 0, mDNStrue, mDNStrue, mDNSfalse);
