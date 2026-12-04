@@ -62,8 +62,9 @@ SOOPTS = -shared
 CP = cp
 RM = rm
 LN = ln -s -f
+UDS_SERVERPATH ?= /var/run/mdnsd
 # CommonServices.h typedefs bool, which is a keyword since C23 (default in GCC >= 15)
-CFLAGS_COMMON = -std=c11 -I$(COREDIR) -I$(SHAREDDIR) -I$(UTILDIR) -I$(DSODIR) -I$(SERVICEREGISTRATIONDIR) -I$(OBJDIR) -fwrapv -W -Wall -DPOSIX_BUILD -DPID_FILE=\"/var/run/mdnsd.pid\" -DMDNS_UDS_SERVERPATH=\"/var/run/mdnsd\" -DMDNS_NO_STRICT=1
+CFLAGS_COMMON = -std=c11 -I$(COREDIR) -I$(SHAREDDIR) -I$(UTILDIR) -I$(DSODIR) -I$(SERVICEREGISTRATIONDIR) -I$(OBJDIR) -fwrapv -W -Wall -DPOSIX_BUILD -DPID_FILE=\"/var/run/mdnsd.pid\" -DMDNS_UDS_SERVERPATH=\"$(UDS_SERVERPATH)\" -DMDNS_NO_STRICT=1
 CFLAGS_PTHREAD =
 LINKOPTS =
 LINKOPTS_PTHREAD = -lpthread
