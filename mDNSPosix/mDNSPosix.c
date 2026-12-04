@@ -18,11 +18,13 @@
 
 #include "mDNSEmbeddedAPI.h"           // Defines the interface provided to the client layer above
 #include "DNSCommon.h"
+#include "uDNS.h"
 #include "mDNSPosix.h"               // Defines the specific types needed to run mDNS on this platform
 #include "PlatformCommon.h"
 #include "dns_sd.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -969,13 +971,22 @@ mDNSexport void FreeEtcHosts(mDNS *const m, AuthRecord *const rr, mStatus result
 mDNSexport mDNSBool mDNSPlatformSetDNSConfig(mDNSBool setservers, mDNSBool setsearch, domainname *const fqdn, DNameListElem **RegDomains,
     DNameListElem **BrowseDomains, mDNSBool ackConfig)
 {
-    (void) setservers;
-    (void) setsearch;
+    extern mDNS mDNSStorage;
     (void) ackConfig;
 
     if (fqdn         ) fqdn->c[0]      = 0;
     if (RegDomains   ) *RegDomains     = NULL;
     if (BrowseDomains) *BrowseDomains  = NULL;
+
+#ifndef UNICAST_DISABLED
+    if (setservers)
+        ParseDNSServers(&mDNSStorage, uDNS_SERVERS_FILE);
+    if (setsearch)
+        ParseSearchDomains(uDNS_SERVERS_FILE);
+#else
+    (void) setservers;
+    (void) setsearch;
+#endif
 
     return mDNStrue;
 }
@@ -1017,11 +1028,17 @@ mDNSlocal void GetUserSpecifiedFriendlyComputerName(domainlabel *const namelabel
     GetUserSpecifiedRFC1034ComputerName(namelabel);
 }
 
+mDNSlocal void StripResolvConfComment(char *line)
+{
+    char *p = strpbrk(line, "#;");
+    if (p != NULL) *p = '\0';
+}
+
 mDNSexport int ParseDNSServers(mDNS *m, const char *filePath)
 {
     char line[256];
     char nameserver[INET6_ADDRSTRLEN + IF_NAMESIZE + 1];
-    char keyword[11];
+    char keyword[16];
     int numOfServers = 0;
     FILE *fp = fopen(filePath, "r");
     if (fp == NULL) return -1;
@@ -1032,8 +1049,9 @@ mDNSexport int ParseDNSServers(mDNS *m, const char *filePath)
     {
         struct in_addr ina;
         line[255]='\0';     // just to be safe
-        if (sscanf(line,"%10s %62s", keyword, nameserver) != 2) continue;   // it will skip whitespaces
-        if (strncasecmp(keyword,"nameserver",10)) continue;
+        StripResolvConfComment(line);
+        if (sscanf(line,"%15s %62s", keyword, nameserver) != 2) continue;   // it will skip whitespaces
+        if (strcasecmp(keyword,"nameserver")) continue;
         if (inet_aton(nameserver, (struct in_addr *)&ina) != 0)
         {
             mDNSAddr DNSAddr;
@@ -1073,6 +1091,68 @@ mDNSexport int ParseDNSServers(mDNS *m, const char *filePath)
     }
     fclose(fp);
     return (numOfServers > 0) ? 0 : -1;
+}
+
+// Parse `search` and `domain` directives from /etc/resolv.conf.
+// Per resolv.conf(5), `domain` and `search` are mutually exclusive and the last instance wins.
+mDNSexport int ParseSearchDomains(const char *filePath)
+{
+    char line[1024];
+    char lastSearchLine[1024] = "";
+    mDNSBool isDomainDirective = mDNSfalse;
+    int numDomains = 0;
+    FILE *fp = fopen(filePath, "r");
+    if (fp == NULL) return -1;
+
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+        char *p = line;
+        char *kw;
+        char *rest;
+
+        StripResolvConfComment(line);
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '\0') continue;
+
+        kw = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        if (*p == '\0') continue;
+        *p++ = '\0';
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '\0') continue;
+        rest = p;
+
+        if (strcasecmp(kw, "search") == 0)
+        {
+            mDNSPlatformStrLCopy(lastSearchLine, rest, sizeof(lastSearchLine));
+            isDomainDirective = mDNSfalse;
+        }
+        else if (strcasecmp(kw, "domain") == 0)
+        {
+            mDNSPlatformStrLCopy(lastSearchLine, rest, sizeof(lastSearchLine));
+            isDomainDirective = mDNStrue;
+        }
+    }
+    fclose(fp);
+
+    if (lastSearchLine[0] != '\0')
+    {
+        char *saveptr = NULL;
+        char *tok = strtok_r(lastSearchLine, " \t\r\n", &saveptr);
+        while (tok != NULL)
+        {
+            if (tok[0] != '\0' && strcmp(tok, ".") != 0)
+            {
+                mDNS_AddSearchDomain_CString(tok, mDNSInterface_Any);
+                numDomains++;
+            }
+            if (isDomainDirective)
+                break;
+            tok = strtok_r(NULL, " \t\r\n", &saveptr);
+        }
+    }
+
+    return numDomains;
 }
 
 mDNSexport mDNSInterfaceID mDNSPlatformInterfaceIDfromInterfaceIndex(mDNS *const m, mDNSu32 index)

@@ -45,6 +45,7 @@ extern int daemon(int, int);
 #endif
 
 #include "mDNSEmbeddedAPI.h"
+#include "uDNS.h"
 #include "mDNSPosix.h"
 #include "mDNSUNP.h"        // For daemon()
 #include "uds_daemon.h"
@@ -91,15 +92,9 @@ mDNSlocal void mDNS_StatusCallback(mDNS *const m, mStatus result)
 static void Reconfigure(mDNS *m)
 {
 #ifndef UNICAST_DISABLED
-    mDNSAddr DynDNSIP;
-    const mDNSAddr dummy = { mDNSAddrType_IPv4, { { { 1, 1, 1, 1 } } } };;
-    mDNS_SetPrimaryInterfaceInfo(m, NULL, NULL, NULL);
-    if (ParseDNSServers(m, uDNS_SERVERS_FILE) < 0)
-        LogMsg("Unable to parse DNS server list. Unicast DNS-SD unavailable");
     ReadDDNSSettingsFromConfFile(m, CONFIG_FILE, &DynDNSHostname, &DynDNSZone, NULL);
-    mDNSPlatformSourceAddrForDest(&DynDNSIP, &dummy);
     if (DynDNSHostname.c[0]) mDNS_AddDynDNSHostName(m, &DynDNSHostname, NULL, NULL);
-    if (DynDNSIP.type) mDNS_SetPrimaryInterfaceInfo(m, &DynDNSIP, NULL, NULL);
+    uDNS_SetupDNSConfig(m);
 #endif
     mDNS_ConfigChanged(m);
 }
