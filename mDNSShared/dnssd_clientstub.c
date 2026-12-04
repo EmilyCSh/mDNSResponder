@@ -90,6 +90,10 @@ static void syslog( int priority, const char * message, ...)
     #include <syslog.h>
     #include <sys/uio.h>
 
+    #ifndef SOCK_CLOEXEC
+        #define SOCK_CLOEXEC 0
+    #endif
+
 #endif
 
 #if !defined(SETIOV)
@@ -815,7 +819,13 @@ static DNSServiceErrorType ConnectToServer(DNSServiceRef *ref, DNSServiceFlags f
         }
         #endif
         *ref = NULL;
+#if defined(_WIN32)
         sdr->sockfd    = socket(AF_DNSSD, SOCK_STREAM, 0);
+#else
+        sdr->sockfd    = socket(AF_DNSSD, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (!dnssd_SocketValid(sdr->sockfd) && SOCK_CLOEXEC && errno == EINVAL)
+            sdr->sockfd = socket(AF_DNSSD, SOCK_STREAM, 0);
+#endif
         sdr->validator = sdr->sockfd ^ ValidatorBits;
         if (!dnssd_SocketValid(sdr->sockfd))
         {
@@ -1022,7 +1032,10 @@ static DNSServiceErrorType deliver_request(ipc_msg_hdr *hdr, DNSServiceOp *sdr)
         #else
         {
             dnssd_sock_t sp[2];
-            if (socketpair(AF_DNSSD, SOCK_STREAM, 0, sp) < 0) deliver_request_bailout("socketpair");
+            int sp_err = socketpair(AF_DNSSD, SOCK_STREAM | SOCK_CLOEXEC, 0, sp);
+            if (sp_err < 0 && SOCK_CLOEXEC && errno == EINVAL)
+                sp_err = socketpair(AF_DNSSD, SOCK_STREAM, 0, sp);
+            if (sp_err < 0) deliver_request_bailout("socketpair");
             else
             {
                 errsd    = sp[0];   // We'll read our four-byte error code from sp[0]
