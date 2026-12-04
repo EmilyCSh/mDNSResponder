@@ -986,7 +986,7 @@ mDNSlocal void GetUserSpecifiedFriendlyComputerName(domainlabel *const namelabel
 mDNSexport int ParseDNSServers(mDNS *m, const char *filePath)
 {
     char line[256];
-    char nameserver[16];
+    char nameserver[INET6_ADDRSTRLEN + IF_NAMESIZE + 1];
     char keyword[11];
     int numOfServers = 0;
     FILE *fp = fopen(filePath, "r");
@@ -995,7 +995,7 @@ mDNSexport int ParseDNSServers(mDNS *m, const char *filePath)
     {
         struct in_addr ina;
         line[255]='\0';     // just to be safe
-        if (sscanf(line,"%10s %15s", keyword, nameserver) != 2) continue;   // it will skip whitespaces
+        if (sscanf(line,"%10s %62s", keyword, nameserver) != 2) continue;   // it will skip whitespaces
         if (strncasecmp(keyword,"nameserver",10)) continue;
         if (inet_aton(nameserver, (struct in_addr *)&ina) != 0)
         {
@@ -1005,6 +1005,20 @@ mDNSexport int ParseDNSServers(mDNS *m, const char *filePath)
             mDNS_AddDNSServer(m, NULL, mDNSInterface_Any, 0, &DNSAddr, UnicastDNSPort, kScopeNone, 0, mDNSfalse, mDNSfalse, mDNSfalse, mDNSfalse, 0, mDNStrue, mDNStrue, mDNSfalse);
             numOfServers++;
         }
+#if HAVE_IPV6
+        else
+        {
+            struct in6_addr in6;
+            mDNSAddr DNSAddr;
+            // Link-local servers need a scope id, which the unicast socket doesn't carry
+            if (strchr(nameserver, '%') || inet_pton(AF_INET6, nameserver, &in6) != 1 || IN6_IS_ADDR_LINKLOCAL(&in6))
+                continue;
+            DNSAddr.type = mDNSAddrType_IPv6;
+            memcpy(DNSAddr.ip.v6.b, &in6, sizeof(DNSAddr.ip.v6.b));
+            mDNS_AddDNSServer(m, NULL, mDNSInterface_Any, 0, &DNSAddr, UnicastDNSPort, kScopeNone, 0, mDNSfalse, mDNSfalse, mDNSfalse, mDNSfalse, 0, mDNStrue, mDNStrue, mDNSfalse);
+            numOfServers++;
+        }
+#endif
     }
     fclose(fp);
     return (numOfServers > 0) ? 0 : -1;
