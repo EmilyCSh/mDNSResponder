@@ -62,6 +62,8 @@ SOOPTS = -shared
 CP = cp
 RM = rm
 LN = ln -s -f
+NM ?= nm
+OBJCOPY ?= objcopy
 UDS_SERVERPATH ?= /var/run/mdnsd
 # CommonServices.h typedefs bool, which is a keyword since C23 (default in GCC >= 15)
 CFLAGS_COMMON = -std=c11 -I$(COREDIR) -I$(SHAREDDIR) -I$(UTILDIR) -I$(DSODIR) -I$(SERVICEREGISTRATIONDIR) -I$(OBJDIR) -fwrapv -W -Wall -DPOSIX_BUILD -DPID_FILE=\"/var/run/mdnsd.pid\" -DMDNS_UDS_SERVERPATH=\"$(UDS_SERVERPATH)\" -DMDNS_NO_STRICT=1
@@ -280,6 +282,35 @@ CLIENTLIBOBJS = $(OBJDIR)/dnssd_clientlib.c.so.o $(OBJDIR)/dnssd_clientstub.c.so
 $(BUILDDIR)/libdns_sd.$(LDSUFFIX): $(CLIENTLIBOBJS)
 	$(LD) $(SOOPTS) $(LINKOPTS) -o $@ $+
 	$(STRIP) $@
+
+# embed target builds the client library as one PIC object (and archive) for linking into a C library.
+# The API listed in dnssd_embed_syms.h is defined as hidden __-prefixed symbols with weak public aliases;
+# every other symbol is made local. dns_sd_embed.h declares the __-prefixed names for the host library.
+embed: setup $(BUILDDIR)/libdns_sd_embed.a $(BUILDDIR)/dns_sd_embed.h
+	@echo "Embeddable client library done"
+
+EMBEDSYMS := $(shell sed -n 's/^DNSSD_EMBED_SYM(\([A-Za-z0-9_]*\))$$/\1/p' $(SHAREDDIR)/dnssd_embed_syms.h)
+EMBEDCFLAGS = $(CFLAGS) $(CFLAGS_COMMON) $(CFLAGS_OS) -fPIC -fvisibility=hidden \
+	'-DDNSSD_EXPORT=__attribute__((visibility("hidden")))' $(foreach s,$(EMBEDSYMS),-D$(s)=__$(s))
+
+$(BUILDDIR)/libdns_sd_embed.o: $(SHAREDDIR)/dnssd_embed.c $(SHAREDDIR)/dnssd_embed_syms.h \
+		$(SHAREDDIR)/dnssd_clientstub.c $(SHAREDDIR)/dnssd_ipc.c $(SHAREDDIR)/dnssd_clientlib.c \
+		$(SHAREDDIR)/dnssd_errstring.c $(SHAREDDIR)/dns_sd.h $(SHAREDDIR)/dnssd_ipc.h | setup
+	$(CC) $(EMBEDCFLAGS) -c -o $@ $<
+	$(NM) -g --defined-only $@ | awk -v keep='$(EMBEDSYMS) $(EMBEDSYMS:%=__%)' \
+		'BEGIN { n = split(keep, k, " "); for (i = 1; i <= n; i++) kept[k[i]] = 1 } NF && !kept[$$NF] { print $$NF }' > $@.local
+	$(OBJCOPY) --localize-symbols=$@.local $@
+	rm -f $@.local
+
+$(BUILDDIR)/libdns_sd_embed.a: $(BUILDDIR)/libdns_sd_embed.o
+	rm -f $@
+	$(AR) rcs $@ $<
+
+$(BUILDDIR)/dns_sd_embed.h: $(SHAREDDIR)/dnssd_embed_syms.h | setup
+	{ echo '#ifndef DNS_SD_EMBED_H'; echo '#define DNS_SD_EMBED_H'; \
+	  echo '#define DNSSD_EXPORT __attribute__((visibility("hidden")))'; \
+	  for s in $(EMBEDSYMS); do echo "#define $$s __$$s"; done; \
+	  echo '#include "dns_sd.h"'; echo '#endif'; } > $@
 
 Clients: setup ../Clients/build/dns-sd
 	@echo "Clients done"
