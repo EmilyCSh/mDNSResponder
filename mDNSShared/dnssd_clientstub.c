@@ -140,7 +140,9 @@ static void syslog( int priority, const char * message, ...)
 // Note: Timeout of 3 secs should be sufficient in normal scenarios, but 60 secs is chosen as a safeguard since
 // some clients may come up before mDNSResponder itself after a BOOT and on rare ocassions IOPM/Keychain/D2D calls
 // in mDNSResponder's INIT may take a much longer time to return
+#ifndef DNSSD_CLIENT_TIMEOUT
 #define DNSSD_CLIENT_TIMEOUT 60
+#endif
 
 #ifdef USE_NAMED_ERROR_RETURN_SOCKET
 #ifndef CTL_PATH_PREFIX
