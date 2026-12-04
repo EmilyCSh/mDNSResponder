@@ -2351,7 +2351,7 @@ mDNSexport void mDNSPlatformSetSocktOpt(void *sock, mDNSTransport_Type transType
 
 mDNSexport mDNSs32 mDNSPlatformGetPID(void)
 {
-    return 0;
+    return (mDNSs32)getpid();
 }
 
 mDNSlocal void mDNSPosixAddToFDSet(int *nfds, fd_set *readfds, int s)
