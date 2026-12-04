@@ -120,6 +120,8 @@ extern int ParseDNSServers(mDNS *m, const char *filePath);
 extern int ParseSearchDomains(const char *filePath);
 extern void mDNSPlatformParseEtcHosts(mDNS *const m, const char *filePath);
 extern void mDNSPlatformClearEtcHosts(mDNS *const m);
+extern mStatus mDNSPlatformWatchConfigFiles(mDNS *const m);
+extern void mDNSPlatformStopWatchConfigFiles(void);
 extern mStatus mDNSPlatformPosixRefreshInterfaceList(mDNS *const m);
 // See comment in implementation.
 

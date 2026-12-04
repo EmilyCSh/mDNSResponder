@@ -204,7 +204,12 @@ int main(int argc, char **argv)
     if (mStatus_NoError == err)
         err = udsserver_init(mDNSNULL, 0);
 
-    Reconfigure(&mDNSStorage);
+    if (mStatus_NoError == err)
+    {
+        Reconfigure(&mDNSStorage);
+        if (mDNSPlatformWatchConfigFiles(&mDNSStorage) != mStatus_NoError)
+            LogMsg("WARNING: Unable to watch %s and %s for changes", uDNS_SERVERS_FILE, uDNS_HOSTS_FILE);
+    }
 
     // Now that we're finished with anything privileged, switch over to running as "nobody"
     if (mStatus_NoError == err)
@@ -233,6 +238,7 @@ int main(int argc, char **argv)
 
     LogMsg("%s stopping", mDNSResponderVersionString);
 
+    mDNSPlatformStopWatchConfigFiles();
     mDNSPlatformClearEtcHosts(&mDNSStorage);
     mDNS_Close(&mDNSStorage);
 

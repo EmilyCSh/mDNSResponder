@@ -60,6 +60,7 @@
 #if defined(TARGET_OS_LINUX) && TARGET_OS_LINUX
 #include <net/if_arp.h>
 #include <sys/ioctl.h>
+#include <sys/inotify.h>
 #include <linux/sockios.h>
 #endif
 
@@ -1329,6 +1330,220 @@ mDNSexport int ParseSearchDomains(const char *filePath)
 
     return numDomains;
 }
+
+#if defined(TARGET_OS_LINUX) && TARGET_OS_LINUX
+
+typedef struct ConfigWatchState
+{
+    int inotifyFD;
+    mDNS *m;
+    int wdEtc;
+    int wdResolvTarget;
+    char resolvTargetDir[PATH_MAX];
+    char resolvTargetBase[NAME_MAX + 1];
+    int wdHostsTarget;
+    char hostsTargetDir[PATH_MAX];
+    char hostsTargetBase[NAME_MAX + 1];
+} ConfigWatchState;
+
+static ConfigWatchState gConfigWatch = { -1, NULL, -1, -1, "", "", -1, "", "" };
+
+#define CONFIG_INOTIFY_MASK (IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ATTRIB)
+
+mDNSlocal void UpdateSymlinkTargetWatch(int inotifyFD, const char *path, int *wd,
+                                        char *dirBuf, size_t dirBufLen,
+                                        char *baseBuf, size_t baseBufLen)
+{
+    char resolved[PATH_MAX];
+    char *slash;
+    const char *dir;
+    const char *base;
+
+    if (realpath(path, resolved) == NULL)
+        return;
+
+    slash = strrchr(resolved, '/');
+    if (slash == NULL)
+        return;
+
+    if (slash == resolved)
+    {
+        dir = "/";
+        base = slash + 1;
+    }
+    else
+    {
+        *slash = '\0';
+        dir = resolved;
+        base = slash + 1;
+    }
+
+    if (strcmp(dir, "/etc") == 0)
+    {
+        if (*wd >= 0)
+        {
+            inotify_rm_watch(inotifyFD, *wd);
+            *wd = -1;
+            dirBuf[0] = '\0';
+            baseBuf[0] = '\0';
+        }
+        return;
+    }
+
+    if (*wd >= 0 && strcmp(dirBuf, dir) == 0)
+    {
+        mDNSPlatformStrLCopy(baseBuf, base, baseBufLen);
+        return;
+    }
+
+    if (*wd >= 0)
+    {
+        inotify_rm_watch(inotifyFD, *wd);
+        *wd = -1;
+    }
+
+    *wd = inotify_add_watch(inotifyFD, dir, CONFIG_INOTIFY_MASK);
+    if (*wd >= 0)
+    {
+        mDNSPlatformStrLCopy(dirBuf, dir, dirBufLen);
+        mDNSPlatformStrLCopy(baseBuf, base, baseBufLen);
+    }
+    else
+    {
+        dirBuf[0] = '\0';
+        baseBuf[0] = '\0';
+    }
+}
+
+mDNSlocal void ConfigFileChangeCallback(int fd, void *context)
+{
+    ConfigWatchState *state = (ConfigWatchState *)context;
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    mDNSBool resolvChanged = mDNSfalse;
+    mDNSBool hostsChanged = mDNSfalse;
+
+    for (;;)
+    {
+        ssize_t len = read(fd, buf, sizeof(buf));
+        if (len <= 0)
+            break;
+
+        const char *ptr = buf;
+        while (ptr < buf + len)
+        {
+            const struct inotify_event *ev = (const struct inotify_event *)ptr;
+            if (ev->len > 0)
+            {
+                if ((ev->wd == state->wdEtc && strcmp(ev->name, "resolv.conf") == 0) ||
+                    (state->wdResolvTarget >= 0 && ev->wd == state->wdResolvTarget &&
+                     strcmp(ev->name, state->resolvTargetBase) == 0))
+                {
+                    resolvChanged = mDNStrue;
+                }
+                else if ((ev->wd == state->wdEtc && strcmp(ev->name, "hosts") == 0) ||
+                         (state->wdHostsTarget >= 0 && ev->wd == state->wdHostsTarget &&
+                          strcmp(ev->name, state->hostsTargetBase) == 0))
+                {
+                    hostsChanged = mDNStrue;
+                }
+            }
+            ptr += sizeof(struct inotify_event) + ev->len;
+        }
+    }
+
+    if (resolvChanged)
+    {
+        LogInfo("Detected change in %s, reloading DNS configuration", uDNS_SERVERS_FILE);
+        UpdateSymlinkTargetWatch(state->inotifyFD, uDNS_SERVERS_FILE, &state->wdResolvTarget,
+                                 state->resolvTargetDir, sizeof(state->resolvTargetDir),
+                                 state->resolvTargetBase, sizeof(state->resolvTargetBase));
+#ifndef UNICAST_DISABLED
+        uDNS_SetupDNSConfig(state->m);
+#endif
+        mDNS_ConfigChanged(state->m);
+    }
+
+    if (hostsChanged)
+    {
+        LogInfo("Detected change in %s, reloading hosts entries", uDNS_HOSTS_FILE);
+        UpdateSymlinkTargetWatch(state->inotifyFD, uDNS_HOSTS_FILE, &state->wdHostsTarget,
+                                 state->hostsTargetDir, sizeof(state->hostsTargetDir),
+                                 state->hostsTargetBase, sizeof(state->hostsTargetBase));
+        mDNSPlatformParseEtcHosts(state->m, uDNS_HOSTS_FILE);
+    }
+}
+
+mDNSexport mStatus mDNSPlatformWatchConfigFiles(mDNS *const m)
+{
+    mStatus err;
+
+    if (gConfigWatch.inotifyFD >= 0)
+        return mStatus_NoError;
+
+    gConfigWatch.inotifyFD = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (gConfigWatch.inotifyFD < 0)
+    {
+        LogMsg("mDNSPlatformWatchConfigFiles: inotify_init1 failed: %s", strerror(errno));
+        return PosixErrorToStatus(errno);
+    }
+
+    gConfigWatch.m = m;
+    gConfigWatch.wdEtc = inotify_add_watch(gConfigWatch.inotifyFD, "/etc", CONFIG_INOTIFY_MASK);
+    if (gConfigWatch.wdEtc < 0)
+    {
+        int saved = errno;
+        LogMsg("mDNSPlatformWatchConfigFiles: inotify_add_watch(/etc) failed: %s", strerror(saved));
+        close(gConfigWatch.inotifyFD);
+        gConfigWatch.inotifyFD = -1;
+        return PosixErrorToStatus(saved);
+    }
+
+    UpdateSymlinkTargetWatch(gConfigWatch.inotifyFD, uDNS_SERVERS_FILE, &gConfigWatch.wdResolvTarget,
+                             gConfigWatch.resolvTargetDir, sizeof(gConfigWatch.resolvTargetDir),
+                             gConfigWatch.resolvTargetBase, sizeof(gConfigWatch.resolvTargetBase));
+    UpdateSymlinkTargetWatch(gConfigWatch.inotifyFD, uDNS_HOSTS_FILE, &gConfigWatch.wdHostsTarget,
+                             gConfigWatch.hostsTargetDir, sizeof(gConfigWatch.hostsTargetDir),
+                             gConfigWatch.hostsTargetBase, sizeof(gConfigWatch.hostsTargetBase));
+
+    err = mDNSPosixAddFDToEventLoop(gConfigWatch.inotifyFD, ConfigFileChangeCallback, &gConfigWatch);
+    if (err != mStatus_NoError)
+    {
+        close(gConfigWatch.inotifyFD);
+        gConfigWatch.inotifyFD = -1;
+        gConfigWatch.wdEtc = -1;
+        gConfigWatch.wdResolvTarget = -1;
+        gConfigWatch.wdHostsTarget = -1;
+    }
+    return err;
+}
+
+mDNSexport void mDNSPlatformStopWatchConfigFiles(void)
+{
+    if (gConfigWatch.inotifyFD >= 0)
+    {
+        mDNSPosixRemoveFDFromEventLoop(gConfigWatch.inotifyFD);
+        close(gConfigWatch.inotifyFD);
+        gConfigWatch.inotifyFD = -1;
+        gConfigWatch.wdEtc = -1;
+        gConfigWatch.wdResolvTarget = -1;
+        gConfigWatch.wdHostsTarget = -1;
+        gConfigWatch.m = NULL;
+    }
+}
+
+#else // !TARGET_OS_LINUX
+
+mDNSexport mStatus mDNSPlatformWatchConfigFiles(mDNS *const m)
+{
+    (void)m;
+    return mStatus_UnsupportedErr;
+}
+
+mDNSexport void mDNSPlatformStopWatchConfigFiles(void)
+{
+}
+
+#endif // TARGET_OS_LINUX
 
 mDNSexport mDNSInterfaceID mDNSPlatformInterfaceIDfromInterfaceIndex(mDNS *const m, mDNSu32 index)
 {
