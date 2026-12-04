@@ -424,7 +424,7 @@ void md5_block_data_order (MD5_CTX *c, const void *p,int num);
  */
 #  if defined(__i386) || defined(__i386__) || defined(__x86_64) || defined(__x86_64__)
 #   define ROTATE(a,n)  ({ register unsigned int ret;   \
-                           asm (           \
+                           __asm__ (           \
                                "roll %1,%0"        \
                                : "=r" (ret)     \
                                : "I" (n), "0" ((unsigned int)a)  \
@@ -433,7 +433,7 @@ void md5_block_data_order (MD5_CTX *c, const void *p,int num);
                          })
 #  elif defined(__powerpc) || defined(__ppc)
 #   define ROTATE(a,n)  ({ register unsigned int ret;   \
-                           asm (           \
+                           __asm__ (           \
                                "rlwinm %0,%1,%2,0,31"  \
                                : "=r" (ret)     \
                                : "r" (a), "I" (n));  \
@@ -450,14 +450,14 @@ void md5_block_data_order (MD5_CTX *c, const void *p,int num);
 /* some GNU C inline assembler templates by <appro@fy.chalmers.se> */
 #  if (defined(__i386) || defined(__i386__) || defined(__x86_64) || defined(__x86_64__)) && !defined(I386_ONLY)
 #   define BE_FETCH32(a)    ({ register unsigned int l=(a); \
-                               asm (           \
+                               __asm__ (           \
                                    "bswapl %0"     \
                                    : "=r" (l) : "0" (l));    \
                                l;                \
                              })
 #  elif defined(__powerpc)
 #   define LE_FETCH32(a)    ({ register unsigned int l; \
-                               asm (           \
+                               __asm__ (           \
                                    "lwbrx %0,0,%1"     \
                                    : "=r" (l)       \
                                    : "r" (a));      \
@@ -466,7 +466,7 @@ void md5_block_data_order (MD5_CTX *c, const void *p,int num);
 
 #  elif defined(__sparc) && defined(OPENSSL_SYS_ULTRASPARC)
 #  define LE_FETCH32(a) ({ register unsigned int l;     \
-                           asm (               \
+                           __asm__ (               \
                                "lda [%1]#ASI_PRIMARY_LITTLE,%0" \
                                : "=r" (l)           \
                                : "r" (a));          \
