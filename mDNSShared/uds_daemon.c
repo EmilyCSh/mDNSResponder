@@ -1244,7 +1244,33 @@ mDNSlocal void set_peer_pid(request_state *request)
         return;
     debugf("set_peer_pid: Client PEEREPID is %d", p);
     request->process_id = p;
-#else   // !LOCAL_PEEREPID
+#elif defined(SO_PEERCRED)
+    struct ucred    cred;
+    socklen_t       len  = sizeof(cred);
+    if (request->sd < 0)
+        return;
+    if (getsockopt(request->sd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0)
+        return;
+    debugf("set_peer_pid: Client PEERCRED pid is %d", (int)cred.pid);
+    request->process_id = cred.pid;
+    if (cred.pid > 0)
+    {
+        char procpath[64];
+        FILE *fp;
+        snprintf(procpath, sizeof(procpath), "/proc/%d/comm", (int)cred.pid);
+        fp = fopen(procpath, "r");
+        if (fp != NULL)
+        {
+            if (fgets(request->pid_name, sizeof(request->pid_name), fp) != NULL)
+            {
+                size_t n = strlen(request->pid_name);
+                if (n > 0 && request->pid_name[n - 1] == '\n')
+                    request->pid_name[n - 1] = '\0';
+            }
+            fclose(fp);
+        }
+    }
+#else   // !LOCAL_PEEREPID && !SO_PEERCRED
     LogInfo("set_peer_pid: Not Supported on this version of OS");
     if (request->sd < 0)
         return;
