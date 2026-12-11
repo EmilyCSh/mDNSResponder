@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Emily <info@emy.sh>
 
 // Public DNS-SD API exported by the "embed" build (see dnssd_embed.c).
 // mDNSPosix/Makefile parses this list: keep one DNSSD_EMBED_SYM per line.

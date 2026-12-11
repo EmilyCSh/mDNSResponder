@@ -290,12 +290,12 @@ embed: setup $(BUILDDIR)/libdns_sd_embed.a $(BUILDDIR)/dns_sd_embed.h
 	@echo "Embeddable client library done"
 
 EMBEDSYMS := $(shell sed -n 's/^DNSSD_EMBED_SYM(\([A-Za-z0-9_]*\))$$/\1/p' $(SHAREDDIR)/dnssd_embed_syms.h)
-EMBEDCFLAGS = $(CFLAGS) $(CFLAGS_COMMON) $(CFLAGS_OS) -fPIC -fvisibility=hidden \
+EMBEDCFLAGS = $(CFLAGS) $(CFLAGS_COMMON) $(CFLAGS_OS) -DDNSSD_EMBED=1 -fPIC -fvisibility=hidden \
 	'-DDNSSD_EXPORT=__attribute__((visibility("hidden")))' $(foreach s,$(EMBEDSYMS),-D$(s)=__$(s))
 
-$(BUILDDIR)/libdns_sd_embed.o: $(SHAREDDIR)/dnssd_embed.c $(SHAREDDIR)/dnssd_embed_syms.h \
+$(BUILDDIR)/libdns_sd_embed.o: $(SHAREDDIR)/dnssd_embed.c $(SHAREDDIR)/dnssd_embed_compat.h $(SHAREDDIR)/dnssd_embed_syms.h \
 		$(SHAREDDIR)/dnssd_clientstub.c $(SHAREDDIR)/dnssd_ipc.c $(SHAREDDIR)/dnssd_clientlib.c \
-		$(SHAREDDIR)/dnssd_errstring.c $(SHAREDDIR)/dns_sd.h $(SHAREDDIR)/dnssd_ipc.h | setup
+		$(SHAREDDIR)/dns_sd.h $(SHAREDDIR)/dnssd_ipc.h | setup
 	$(CC) $(EMBEDCFLAGS) -c -o $@ $<
 	$(NM) -g --defined-only $@ | awk -v keep='$(EMBEDSYMS) $(EMBEDSYMS:%=__%)' \
 		'BEGIN { n = split(keep, k, " "); for (i = 1; i <= n; i++) kept[k[i]] = 1 } NF && !kept[$$NF] { print $$NF }' > $@.local

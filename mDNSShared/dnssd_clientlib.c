@@ -30,8 +30,10 @@
 #include <string.h>
 
 #include "dns_sd.h"
+#ifndef DNSSD_EMBED
 #include "SCCSVersioning.h"
 #include "mdns_strict.h"
+#endif
 
 #if defined(_WIN32)
 // disable warning "conversion from <data> to uint16_t"

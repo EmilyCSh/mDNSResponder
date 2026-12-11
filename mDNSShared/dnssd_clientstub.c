@@ -39,7 +39,9 @@
 #define DEBUG_64BIT_SCM_RIGHTS 0
 #endif
 
+#ifndef DNSSD_EMBED
 #include "mdns_strict.h"
+#endif
 
 #if defined(_WIN32)
 

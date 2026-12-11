@@ -55,7 +55,9 @@ char *win32_strerror(int inErrorCode)
 
 #endif
 
+#ifndef DNSSD_EMBED
 #include "mdns_strict.h"
+#endif
 
 static uint8_t *_write_big32(uint8_t *ptr, const uint32_t u32)
 {

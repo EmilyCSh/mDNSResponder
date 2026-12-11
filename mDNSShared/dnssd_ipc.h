@@ -30,7 +30,9 @@
 #define DNSSD_IPC_H
 
 #include "dns_sd.h"
+#ifndef DNSSD_EMBED
 #include "general.h"
+#endif
 
 //
 // Common cross platform services
