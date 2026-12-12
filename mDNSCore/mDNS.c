@@ -1420,7 +1420,7 @@ mDNSlocal void DecrementAutoTargetServices(mDNS *const m, AuthRecord *const rr)
             m->AutoTargetServices--;
             LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEBUG, "DecrementAutoTargetServices: AutoTargetServices %u Record " PRI_S,
                 m->AutoTargetServices, ARDisplayString(m, rr));
-            if (m->AutoTargetServices == 0)
+            if (m->AutoTargetServices == 0 && !m->AdvertiseLocalAddresses)
             {
                 for (intf = m->HostInterfaces; intf; intf = intf->next)
                 {
@@ -13936,7 +13936,7 @@ mDNSlocal void AdvertiseInterface(mDNS *const m, NetworkInterfaceInfo *set)
 
 mDNSlocal void AdvertiseInterfaceIfNeeded(mDNS *const m, NetworkInterfaceInfo *set)
 {
-    if (m->AutoTargetServices > 0) AdvertiseInterface(m, set);
+    if (m->AdvertiseLocalAddresses || m->AutoTargetServices > 0) AdvertiseInterface(m, set);
 }
 
 mDNSlocal void DeadvertiseInterface(mDNS *const m, NetworkInterfaceInfo *set, DeadvertiseFlags flags)
